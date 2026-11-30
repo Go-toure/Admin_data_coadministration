@@ -236,6 +236,8 @@ def main():
                     help="geo_code: do not use the extended layers (manual decisions, Ethiopia woreda to zone, relaxed, old shape, name similarity)")
     ap.add_argument("--no-afrogdb-codes", action="store_true",
                     help="do not add the geo_code / geo_match columns (AFROGDB district code)")
+    ap.add_argument("--no-stray-campaign", action="store_true",
+                    help="do not move lines coded with a campaign that is not in the lookup to the lookup campaign they repeat (same date and districts)")
     ap.add_argument("--no-fill-province", action="store_true",
                     help="do not fill an empty Province (or NA) from the district: geography reference first, then the live file")
     ap.add_argument("--no-fix-province", action="store_true",
@@ -620,6 +622,36 @@ def main():
         if tp_log:
             print("total population rule: %d cell(s) filled in %d record(s)" % (len(tp_log), len({i for i, _, _, _ in tp_log})), flush=True)
 
+    # lines coded with a campaign that is not in the lookup but that repeat the districts (and figures) of a lookup campaign of the same date:
+    # they take that campaign's code and round; the exact copies are removed (listed in Removed_copies)
+    stray_drop = pd.Series(False, index=df.index)
+    stray_log = pd.DataFrame()
+    if lk is not None and not getattr(a, "no_stray_campaign", False):
+        st_ren, stray_drop, st_pop, stray_log = find_stray_campaign_copies(df, lk)
+        for i, (rsp_, rnd_) in st_ren.items():
+            if stray_drop[i]:
+                continue
+            for col_, val_ in (("Response", rsp_), ("Round_Add", rnd_)):
+                old_ = df.at[i, col_]
+                if str(old_) == str(val_):
+                    continue
+                df.at[i, col_] = val_
+                repl[(i, col_)] = val_
+                repairs.append({"Excel row": int(df.at[i, "_row"]), "Country": df.at[i, "Country"], "Province": df.at[i, "Province"],
+                                "District": df.at[i, "District"], "SIA_date": _dkey(df.at[i, "SIA_date"]), "Column": col_,
+                                "Found": old_, "Rule": "Campaign code not in the lookup, same date and districts as a lookup campaign",
+                                "Restored": val_, "Source": "lookup + districts of the campaign", "Confidence": "high", "Check": ""})
+        for i, col_, old_, new_, why_ in st_pop:
+            df.at[i, col_] = new_
+            repl[(i, col_)] = new_
+            repairs.append({"Excel row": int(df.at[i, "_row"]), "Country": df.at[i, "Country"], "Province": df.at[i, "Province"],
+                            "District": df.at[i, "District"], "SIA_date": _dkey(df.at[i, "SIA_date"]), "Column": col_,
+                            "Found": "" if pd.isna(old_) else old_, "Rule": "Population cannot be right; the copy of the line under another code has a plausible one",
+                            "Restored": new_, "Source": why_, "Confidence": "medium", "Check": ""})
+        if len(stray_log):
+            print("campaign code not in the lookup moved to the campaign it repeats: %d lines (%s), %d removed as copies, %d population value(s) corrected" %
+                  (len(stray_log), ", ".join(sorted(set(stray_log["Response"].astype(str)))), int(stray_drop.sum()), len(st_pop)), flush=True)
+
     # duplicates (the portal's duplicate check and fix) and records that already exist in the repository
     dup_drop = pd.Series(False, index=df.index)
     dup_log, dup_groups = pd.DataFrame(), pd.DataFrame()
@@ -651,9 +683,12 @@ def main():
                   (int(copy_drop.sum()), ", ".join(sorted(set(copy_log["Response"].astype(str) + " " + copy_log["Round_Add"].astype(str))))),
                   flush=True)
 
-    pre_drop = copy_drop | dup_drop | exist_drop
+    if len(stray_log):
+        copy_log = pd.concat([copy_log, stray_log], ignore_index=True) if len(copy_log) else stray_log
+    pre_drop = copy_drop | dup_drop | exist_drop | stray_drop
     pre_label = pd.Series("", index=df.index)
     pre_label[copy_drop] = "(copied round removed)"
+    pre_label[stray_drop] = "(copy under another campaign code removed)"
     pre_label[dup_drop] = "(duplicate removed)"
     pre_label[exist_drop] = "(already in the repository)"
 
@@ -1848,6 +1883,128 @@ def fill_blank_response(df, lk):
         for i in rows:
             out[i] = {"set": {"Response": name}, "why": why, "confidence": "high" if near is None else "medium", "check": ""}
     return out
+
+
+_ROMAN = {"I": "1", "II": "2", "III": "3", "IV": "4", "V": "5", "VI": "6"}
+
+
+def _dn(x):
+    """District name for matching two spellings of the same district: _qn, a trailing roman numeral read as a digit
+    (KALAMU I = KALAMU 1), spaces removed (BENA TSHIADI = BENATSHIADI)."""
+    t = _qn(x).split()
+    if len(t) > 1 and t[-1] in _ROMAN:
+        t[-1] = _ROMAN[t[-1]]
+    return "".join(t)
+
+
+def find_stray_campaign_copies(df, lk, days=7, min_match=0.75, agree=0.02):
+    """A campaign code that is NOT in the lookup, written for lines that are the same districts of a campaign the lookup knows.
+
+    Example (DRC, September 2026): 4 lines coded DRC-2026-sNIDs-04-nOPV Rnd4, 3 Sept 2026, are Kalamu 1, Kalamu 2, Lubondaie and Bena Tshadi
+    of the campaign DRC-2026-09-sNID_nOPV_bOPV Rnd1 (the same date; the districts are spelled Kalamu I, Kalamu II, Lubondayi, Bena-Tshiadi),
+    with the same figures. The review then counted two September rounds.
+
+    A (country, Response, date) group is recognised only when ALL hold: its Response is not a name of the lookup; the lookup has exactly
+    ONE round of the country starting within `days` days of the date, with a compatible vaccine; that round has lines in the data; and
+    at least `min_match` of the group's districts are found in those lines (exact name once roman numerals and separators are ignored,
+    or at least 85% alike with one single candidate; same Admin_3 when the line has one).
+    Then every line of the group takes the Response and the round of that campaign. A line whose vaccinated total agrees (within `agree`)
+    with the line of the same district in the campaign is a copy: it is dropped. A line of a district the campaign does not have, or with
+    other figures, is kept (with the campaign's code) and listed. When the campaign's line has a population that cannot be right (coverage
+    above 300%) and the copy's makes a plausible coverage, the population of the copy is used (and TotPop when it was 5 x the wrong one).
+    Returns (renames {idx: (Response, Round_Add)}, drop mask, pop fixes [(idx, col, old, new, why)], log DataFrame)."""
+    import difflib
+    renames, pop_fixes, rows = {}, [], []
+    drop = pd.Series(False, index=df.index)
+    empty = (renames, drop, pop_fixes, pd.DataFrame())
+    if lk is None or df.empty or not {"Country", "Response", "SIA_date", "District"} <= set(df.columns):
+        return empty
+    names = set(lk["_rk"])
+    ck, rk, dk = df["Country"].map(_lkc), df["Response"].map(_rk), df["SIA_date"].map(_dkey)
+    cand_rows = (rk != "") & ~rk.isin(names) & (dk != "")
+    if not cand_rows.any():
+        return empty
+    ld = pd.to_datetime(lk["_d"], errors="coerce")
+
+    def num_(i, c):
+        v = pd.to_numeric(df.at[i, c], errors="coerce") if c in df.columns else np.nan
+        return float(v) if pd.notna(v) else np.nan
+
+    def vacc(i):
+        v = num_(i, "TotalNbrVaccPolio")
+        if not (v > 0):
+            v = num_(i, "Total_Nbr_1dose_Plus_vaccPolio_0_59M")
+        return v
+
+    for (c, r_, d_), g in df[cand_rows].groupby([ck[cand_rows], rk[cand_rows], dk[cand_rows]]):
+        try:
+            gap = (ld - pd.Timestamp(d_)).abs().dt.days
+        except Exception:
+            continue
+        e = lk[(lk["_ck"] == c) & (gap <= days)]
+        if "Vaccine_type" in g.columns and "_vs" in e.columns:
+            vs = set().union(*[_vset(v) for v in g["Vaccine_type"]])
+            if vs:
+                e = e.loc[[(not v) or bool(v & vs) for v in e["_vs"]]]
+        e = e.drop_duplicates(["_rk", "_rn"])
+        if len(e) != 1:
+            continue
+        x = e.iloc[0]
+        tgt = df.index[(ck == c) & (rk == x["_rk"])]
+        if not len(tgt) or not x["_d"]:
+            continue
+        tgt = [t for t in tgt if dk[t] and abs((pd.Timestamp(dk[t]) - pd.Timestamp(x["_d"])).days) <= days]
+        if not tgt:
+            continue
+        by_name, by_a3 = {}, {}
+        for t in tgt:
+            by_name.setdefault(_dn(df.at[t, "District"]), []).append(t)
+        names_t = list(by_name)
+        match = {}
+        for i in g.index:
+            k = _dn(df.at[i, "District"])
+            if not k:
+                continue
+            cands = by_name.get(k)
+            if not cands:
+                near = difflib.get_close_matches(k, names_t, n=2, cutoff=0.85)
+                cands = by_name[near[0]] if len(near) == 1 or (len(near) == 2 and difflib.SequenceMatcher(None, k, near[0]).ratio() - difflib.SequenceMatcher(None, k, near[1]).ratio() > 0.05) else None
+            if cands and "Admin_3" in df.columns:
+                a3 = _nk(df.at[i, "Admin_3"])
+                cands = [t for t in cands if _nk(df.at[t, "Admin_3"]) == a3]
+            if cands and len(cands) == 1:
+                match[i] = cands[0]
+        if len(match) < min_match * len(g):
+            continue
+        resp_t = df.loc[tgt, "Response"].astype(str).value_counts().index[0]
+        rnd_t = df.loc[tgt, "Round_Add"].astype(str).value_counts().index[0]
+        why = "code %s is not in the lookup; %s (%s) is the only round of the country starting within %d days of %s and %d of the %d lines are its districts" % (
+            g["Response"].iloc[0], x["OBR Name"], x["Round Number"], days, d_, len(match), len(g))
+        for i in g.index:
+            renames[i] = (resp_t, rnd_t)
+            t = match.get(i)
+            action = "renamed to %s %s" % (resp_t, rnd_t)
+            if t is not None:
+                v_s, v_t = vacc(i), vacc(t)
+                if v_s > 0 and v_t > 0 and abs(v_s - v_t) <= agree * max(v_s, v_t):
+                    drop[i] = True
+                    action = "removed: the same district and figures as the line of %s (%s)" % (resp_t, df.at[t, "District"])
+                    p_s, p_t = num_(i, "PopPolio"), num_(t, "PopPolio")
+                    if p_s > 0 and p_t > 0 and v_t / p_t > 3 and 0.5 <= v_t / p_s <= CV_HIGH:
+                        pop_fixes.append((t, "PopPolio", df.at[t, "PopPolio"], p_s,
+                                          "population %s gives %.0f%% coverage; the copy's %s is plausible" % (p_t, 100 * v_t / p_t, p_s)))
+                        tp_t = num_(t, "TotPop")
+                        if np.isnan(tp_t) or tp_t == 0 or abs(tp_t - 5 * p_t) < 1:
+                            pop_fixes.append((t, "TotPop", df.at[t, "TotPop"], 5 * p_s, "5 x the corrected PopPolio"))
+                else:
+                    action += "; kept: its figures differ from the line of the same district in the campaign"
+            else:
+                action += "; kept: a district the campaign does not list"
+            rows.append({"Original_row": int(df.at[i, "_row"]) if "_row" in df.columns else i, "Country": df.at[i, "Country"],
+                         "Province": df.at[i, "Province"], "District": df.at[i, "District"], "SIA_date": d_,
+                         "Round_Add": df.at[i, "Round_Add"], "Response": df.at[i, "Response"],
+                         "TotalNbrVaccPolio": df.at[i, "TotalNbrVaccPolio"], "Reason": why + " - " + action})
+    return renames, drop, pop_fixes, pd.DataFrame(rows)
 
 
 def find_geo(user_path, src):
