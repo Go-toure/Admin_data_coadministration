@@ -63,7 +63,7 @@ Everything is written under DIR (default: coadmin_output):
   DIR/review/Feedback_suspicious_coverage.xlsx              to send to the countries / focal points
 
 By default it also corrects PopPolio (CVPolio, the district's other rounds, then a model on the district's
-history; needs scikit-learn). Switches to leave a step out: --no-fix-poppolio, --no-model-poppolio,
+history; needs scikit-learn). Switches to leave a step out: --no-fix-poppolio, --no-model-poppolio, --no-total-pop-rule,
 --no-dictionary, --no-audit, --no-feedback.
 
 After the run: open the admin data in Excel and save once (stores the check_dp values), upload both files
@@ -188,6 +188,8 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("src", help="the admin data workbook (AFRO_admin_data.xlsx)")
     ap.add_argument("--out-dir", default="coadmin_output", help="folder for all the outputs (default: coadmin_output)")
+    ap.add_argument("--no-total-pop-rule", action="store_true",
+                    help="do not apply the total population rule (TotPop = 5 x TotalNbrVaccPolio when TotPop is empty or 0 on a line with children vaccinated)")
     ap.add_argument("--no-fix-poppolio", action="store_true",
                     help="do not correct PopPolio (coverage above %.1f or below %.1f with a plausible CVPolio, "
                          "district median, decimals)" % (CV_HIGH, CV_LOW))
@@ -587,6 +589,21 @@ def main():
     if date_log:
         print("SIA_date written as text converted: %d records" % len(date_log), flush=True)
     prov_log = prov_log + date_log
+
+    # total population missing on a line with children vaccinated: the programme's rule (TotPop = 5 x vaccinated; target = vaccinated when it is empty too).
+    # Applied to the live data and to what is added; once filled, a line no longer qualifies, so it is a one-time correction.
+    if not getattr(a, "no_total_pop_rule", False):
+        tp_log = total_pop_rule(df)
+        for i, col, old_, new_ in tp_log:
+            df.at[i, col] = new_
+            repl[(i, col)] = new_
+            repairs.append({"Excel row": int(df.at[i, "_row"]), "Country": df.at[i, "Country"], "Province": df.at[i, "Province"],
+                            "District": df.at[i, "District"], "SIA_date": _dkey(df.at[i, "SIA_date"]), "Column": col,
+                            "Found": old_, "Rule": "Total population empty or 0 on a line with children vaccinated: TotPop = 5 x TotalNbrVaccPolio; "
+                                                   "PopPolio = TotalNbrVaccPolio when it was empty or 0 as well",
+                            "Restored": new_, "Source": "programme rule", "Confidence": "rule", "Check": ""})
+        if tp_log:
+            print("total population rule: %d cell(s) filled in %d record(s)" % (len(tp_log), len({i for i, _, _, _ in tp_log})), flush=True)
 
     # duplicates (the portal's duplicate check and fix) and records that already exist in the repository
     dup_drop = pd.Series(False, index=df.index)
@@ -1223,6 +1240,23 @@ def _parse_sia_range(s):
                 except Exception:
                     return pd.NaT
     return pd.NaT
+
+
+def total_pop_rule(df):
+    """The programme's rule for a line that gives children vaccinated but no total population: TotPop = 5 x TotalNbrVaccPolio, and the target
+    (PopPolio) = TotalNbrVaccPolio when it is empty or 0 as well. A target the line gives is never replaced; a line with nothing vaccinated is left
+    alone. Returns [(row index, column, old value, new value)]; the caller writes them (idempotent: once filled, a line no longer qualifies)."""
+    if not {"TotPop", "PopPolio", "TotalNbrVaccPolio"} <= set(df.columns):
+        return []
+    vv, tp, pp = num(df["TotalNbrVaccPolio"]), num(df["TotPop"]), num(df["PopPolio"])
+    out = []
+    for i in df.index[((vv > 0) & (tp.isna() | (tp <= 0))).fillna(False).values]:
+        v = float(vv[i])
+        new_t = int(round(v * 5)) if abs(v - round(v)) < 1e-9 else v * 5
+        out.append((i, "TotPop", "" if pd.isna(tp[i]) else df.at[i, "TotPop"], new_t))
+        if pd.isna(pp[i]) or pp[i] <= 0:
+            out.append((i, "PopPolio", "" if pd.isna(pp[i]) else df.at[i, "PopPolio"], int(round(v)) if abs(v - round(v)) < 1e-9 else v))
+    return out
 
 
 def _pk_clean(s):
