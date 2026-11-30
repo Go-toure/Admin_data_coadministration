@@ -236,6 +236,8 @@ def main():
                     help="geo_code: do not use the extended layers (manual decisions, Ethiopia woreda to zone, relaxed, old shape, name similarity)")
     ap.add_argument("--no-afrogdb-codes", action="store_true",
                     help="do not add the geo_code / geo_match columns (AFROGDB district code)")
+    ap.add_argument("--no-fill-province", action="store_true",
+                    help="do not fill an empty Province (or NA) from the district: geography reference first, then the live file")
     ap.add_argument("--no-fix-province", action="store_true",
                     help="do not correct a province that belongs to another country (it is then only reported)")
     ap.add_argument("--check-only", action="store_true",
@@ -484,6 +486,19 @@ def main():
                                  "Source": r.source})
             if len(prov_log) > n_prov0:
                 print("province of another country corrected: %d records" % (len(prov_log) - n_prov0), flush=True)
+    # an EMPTY Province (or NA) is filled from the district: the geography reference (shapefile) first, then the live data itself.
+    # Applies to the live records too; once filled a record no longer qualifies, so it is a one-time correction. Ambiguous districts stay empty.
+    if geo is not None and not getattr(a, "no_fill_province", False):
+        pf_ = fill_missing_province(df, geo, live=df)
+        for i, (prov_, why_) in pf_.items():
+            old_ = df.at[i, "Province"]
+            df.at[i, "Province"] = prov_
+            repl[(i, "Province")] = prov_
+            prov_log.append({"Excel row": int(df.at[i, "_row"]), "Country": df.at[i, "Country"], "District": df.at[i, "District"],
+                             "Column": "Province", "Found": "" if pd.isna(old_) else old_, "Restored": prov_, "Source": why_})
+        if pf_:
+            print("empty province filled from the district: %d records (%s)" %
+                  (len(pf_), ", ".join(sorted({c_ for c_ in df.loc[list(pf_), "Country"].astype(str)}))), flush=True)
 
     # an empty Response is filled from the campaign lookup (country + start date + round)
     if lk is not None and not a.no_fill_response:
@@ -2058,7 +2073,7 @@ def fill_missing_province(df, geo, live=None):
             if ans is None and live is not None and len(live):
                 if live_map is None:
                     lv = live[["Country", "Province", "District"]].dropna()
-                    lv = lv[lv["Province"].astype(str).str.strip() != ""]
+                    lv = lv[~lv["Province"].astype(str).str.strip().str.lower().isin(("", "nan", "none", "na", "n/a", "-"))]
                     live_map = {}
                     for c_, p_, d_ in zip(lv["Country"].map(_qcountry), lv["Province"], lv["District"].map(_qn)):
                         live_map.setdefault((c_, d_), set()).add(p_)
