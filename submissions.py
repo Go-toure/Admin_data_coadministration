@@ -1912,6 +1912,11 @@ def prepare_file(path, ctx, prof, template_cols, folder_country=None):
                 P.at[i, col] = float(v) if col in prof["numeric"] else v
                 filled[col] += 1
     det["defaults"] = pd.DataFrame([{"Column": c, "Records_filled": n, "Value": prof["defaults"].get(c, "(per country)")} for c, n in filled.items()])
+    try:
+        det["target_est"] = estimate_missing_target(P, ctx, notes)
+    except Exception as e:
+        det["target_est"] = []
+        det.setdefault("warnings", []).append("Target estimate from the history failed: %s" % e)
     det["notes"] = pd.DataFrame(notes.rows)
     det["note_counts"] = pd.DataFrame([{"Rule": r, "Column": c, "Cells": n} for (r, c), n in notes.counts.most_common()])
     # values never seen in the live file
@@ -1923,7 +1928,7 @@ def prepare_file(path, ctx, prof, template_cols, folder_country=None):
                     unseen.append({"Column": c, "Value": v, "Records": int(k), "Message": "never seen in the live file"})
     det["unseen"] = pd.DataFrame(unseen)
     # the portal quality checks on the records, with the live records of the same countries as context
-    det["issues"] = quality_issues(P, ctx, prof)
+    det["issues"] = downgrade_facility_targets(P, quality_issues(P, ctx, prof))
     iss = det["issues"]
     s["qc_errors"] = int(iss.loc[iss["severity"] == "Error", "Excel_row"].nunique()) if len(iss) else 0
     s["qc_warnings"] = int(iss.loc[(iss["severity"] == "Warning") & ~iss["check"].isin(["coverage_ceiling", "coverage_high"]), "Excel_row"].nunique()) if len(iss) else 0
@@ -1966,6 +1971,9 @@ def prepare_file(path, ctx, prof, template_cols, folder_country=None):
         reasons.append("vaccine against the lookup: " + m_); codes.append("vaccine_vs_lookup")
     if lay["class"] != "template":
         reasons.append("layout: " + lay["class"]); codes.append("layout_mapped" if str(lay["class"]).startswith("mapped") else ("etally" if lay.get("etally") else "layout_other"))
+    if det.get("target_est"):
+        codes.append("target_estimated")
+        reasons.append("target population estimated from the district's own history, not written in the file (please confirm): " + "; ".join(det["target_est"][:3]))
     if det.get("from_live"):
         codes.append("campaign_from_live")
         reasons.append("campaign details taken from the live file (same place and number vaccinated), not written in the file (please confirm): " + "; ".join(det["from_live"][:3]))
@@ -2635,6 +2643,66 @@ def load_closed_keys(out_root):
         return set()
 
 
+def estimate_missing_target(P, ctx, notes):
+    """A district line with children vaccinated but no target population: the target is estimated from the district's own history in the live file
+    (the median of its last three campaigns with a target), the same idea as the population model of the build, which only sees records that are
+    already live. Only when the estimate is plausible for the figure vaccinated (coverage between 20% and 150%). A sub-district line is never
+    estimated this way (the live file keeps the district, not the facility). Returns [message] for the report."""
+    b = ctx.builder
+    if ctx.live is None or not {"PopPolio", "TotalNbrVaccPolio", "District", "Country"} <= set(P.columns):
+        return []
+    vacc = pd.to_numeric(P["TotalNbrVaccPolio"], errors="coerce")
+    pop = pd.to_numeric(P["PopPolio"], errors="coerce")
+    a3 = P["Admin_3"].map(is_empty) if "Admin_3" in P.columns else pd.Series(True, index=P.index)
+    todo = P.index[((vacc > 0) & (pop.isna() | (pop <= 0)) & a3).fillna(False).values]
+    if not len(todo):
+        return []
+    lv = ctx.live[["Country", "District", "SIA_date", "PopPolio"]].copy()
+    lv["_p"] = pd.to_numeric(lv["PopPolio"], errors="coerce")
+    lv = lv[lv["_p"] > 0]
+    lv["_d"] = pd.to_datetime(lv["SIA_date"], errors="coerce")
+    lv = lv.dropna(subset=["_d"])
+    lv["_ck"], lv["_dk"] = lv["Country"].map(b._qcountry), lv["District"].map(b._qn)
+    G = {k: g for k, g in lv.groupby(["_ck", "_dk"])}
+    out, done = [], {}
+    for i in todo:
+        key = (b._qcountry(P.at[i, "Country"]), b._qn(P.at[i, "District"]))
+        g = G.get(key)
+        if g is None:
+            continue
+        per = g.groupby("_d")["_p"].median().sort_index(ascending=False).head(3)
+        est = float(per.median())
+        v = float(vacc[i])
+        if not (0.2 <= v / est <= 1.5):
+            continue
+        P.at[i, "PopPolio"] = float(round(est))
+        notes.add(rowref(P, i), "PopPolio", "" if pd.isna(pop[i]) else pop[i], int(round(est)),
+                  "target estimated from the district's history (median of %d earlier campaign(s): %s)" % (len(per), ", ".join(d.strftime("%Y-%m-%d") for d in per.index)))
+        done[key] = done.get(key, 0) + 1
+    for (c_, d_), n in done.items():
+        out.append("%s: %d record(s) of %s" % (c_, n, d_))
+    return out
+
+
+def downgrade_facility_targets(P, iss):
+    """'Vaccinated children reported but the target population is missing or zero' on a SUB-DISTRICT line (Admin_3: a health facility, a hospital)
+    is an Error only when the district has no target at all: when the same district and round in the file has a target (the sum of its lines), the
+    district's figures stand and the line is a Warning. Returns the issues."""
+    if iss is None or not len(iss) or "Admin_3" not in P.columns or "PopPolio" not in P.columns or "check" not in iss.columns:
+        return iss
+    pop = pd.to_numeric(P["PopPolio"], errors="coerce").fillna(0)
+    grp = [P[c].astype(str) for c in ("Country", "District", "SIA_date", "Round_Add", "Response") if c in P.columns]
+    tot = pop.groupby(grp).transform("sum")
+    ok = (~P["Admin_3"].map(is_empty)) & (tot > 0) & (pop <= 0)
+    rows = {str(rowref(P, i)) for i in P.index[ok.values]}
+    m = (iss["check"] == "target_missing") & iss["Excel_row"].astype(str).isin(rows)
+    if m.any():
+        iss = iss.copy()
+        iss.loc[m, "severity"] = "Warning"
+        iss.loc[m, "message"] = "Sub-district line with children vaccinated but no target; the district has a target in this round, so its figures stand"
+    return iss
+
+
 def quality_issues(P, ctx, prof):
     b = ctx.builder
     ctry = set(P["Country"].dropna().unique())
@@ -3191,7 +3259,7 @@ def auto_reasons_ok(why):
 # round of the lookup (same country, campaign, date and round) and the vaccine agrees with the lookup, a campaign that the file did not
 # write but the lookup gave, a year typed wrongly that the lookup's date confirms, and an eTally export added up by LGA are harmless too.
 AUTO_CODES = {"left_out", "other_figures", "layout_mapped", "warnings"}
-AUTO_CODES_LOOKUP = {"campaign_inferred", "year_fixed", "etally", "date_standardized", "vaccine_corrected"}
+AUTO_CODES_LOOKUP = {"campaign_inferred", "year_fixed", "etally", "date_standardized", "vaccine_corrected", "target_estimated"}
 
 
 def auto_codes_ok(e):
@@ -3301,6 +3369,7 @@ CODE_MEANING = {
     "sheets_skipped": ("a sheet with column names that could not be read", "the country or a person"),
     "non_numbers": ("cells that are not numbers", "the country"),
     "year_fixed": ("year of a date corrected", "the engine when the lookup confirms it"),
+    "target_estimated": ("a district line with no target: estimated from the district's earlier campaigns", "the engine when the lookup confirms the campaign"),
     "date_far": ("a date far from the campaign", "a person"),
     "older_campaign": ("records of an older campaign inside the file", "a person"),
     "etally": ("eTally export added up by LGA", "the engine when the lookup confirms the campaign"),
