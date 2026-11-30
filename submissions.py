@@ -1913,6 +1913,11 @@ def prepare_file(path, ctx, prof, template_cols, folder_country=None):
                 filled[col] += 1
     det["defaults"] = pd.DataFrame([{"Column": c, "Records_filled": n, "Value": prof["defaults"].get(c, "(per country)")} for c, n in filled.items()])
     try:
+        det["total_pop_filled"] = fill_missing_total_pop(P, notes)
+    except Exception as e:
+        det["total_pop_filled"] = 0
+        det.setdefault("warnings", []).append("Total population rule failed: %s" % e)
+    try:
         det["target_est"] = estimate_missing_target(P, ctx, notes)
     except Exception as e:
         det["target_est"] = []
@@ -1952,6 +1957,8 @@ def prepare_file(path, ctx, prof, template_cols, folder_country=None):
     if s.get("aliases"):
         infos.append("records matched to a live record under another campaign name or round (the live record is kept as it is): " +
                      "; ".join("%s %s -> %s %s (%d)" % (a_["file_name"], a_["file_round"], a_["live_name"], a_["live_round"], a_["records"]) for a_ in s["aliases"][:4]))
+    if det.get("total_pop_filled"):
+        infos.append("%d line(s) with an empty or zero total population: TotPop = 5 x TotalNbrVaccPolio, and the target = TotalNbrVaccPolio when it was empty or zero (see Normalised_cells)" % det["total_pop_filled"])
     if s.get("dup_removed"):
         infos.append("%d duplicate record(s) removed (same place and figures as a live record under another campaign name, round or date): see the Records sheet" % s["dup_removed"])
     for m_ in det.get("date_std", []) or []:
@@ -2641,6 +2648,27 @@ def load_closed_keys(out_root):
         return {k for g in d.get("closed", []) for k in g.get("keys", [])}
     except (OSError, ValueError, AttributeError):
         return set()
+
+
+def fill_missing_total_pop(P, notes):
+    """A line with children vaccinated and an empty or zero total population (TotPop): TotPop = 5 x TotalNbrVaccPolio (the rule of the programme for a
+    line that gives no population), and the target (PopPolio) = TotalNbrVaccPolio when it is empty or zero as well. A target that the file gives is never
+    replaced. Returns the number of lines."""
+    if not {"TotPop", "PopPolio", "TotalNbrVaccPolio"} <= set(P.columns):
+        return 0
+    vacc = pd.to_numeric(P["TotalNbrVaccPolio"], errors="coerce")
+    tp = pd.to_numeric(P["TotPop"], errors="coerce")
+    pop = pd.to_numeric(P["PopPolio"], errors="coerce")
+    n = 0
+    for i in P.index[((vacc > 0) & (tp.isna() | (tp <= 0))).fillna(False).values]:
+        v = float(vacc[i])
+        P.at[i, "TotPop"] = v * 5
+        notes.add(rowref(P, i), "TotPop", "" if pd.isna(tp[i]) else tp[i], v * 5, "total population empty or 0: 5 x the number vaccinated (TotalNbrVaccPolio)")
+        if pd.isna(pop[i]) or pop[i] <= 0:
+            P.at[i, "PopPolio"] = v
+            notes.add(rowref(P, i), "PopPolio", "" if pd.isna(pop[i]) else pop[i], v, "target empty or 0 and no total population: the number vaccinated (TotalNbrVaccPolio)")
+        n += 1
+    return n
 
 
 def estimate_missing_target(P, ctx, notes):
