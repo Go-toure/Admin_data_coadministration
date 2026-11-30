@@ -1187,6 +1187,41 @@ def parse_sia_text(x):
             return pd.Timestamp(pd.to_datetime(s, format=fmt))
         except Exception:
             continue
+    return _parse_sia_range(s)
+
+
+_RANGE_SPLIT = r"\s+(?:to|au|until|through|-|\u2013|\u2014)\s+|\s*[\u2013\u2014]\s*"
+
+
+def _parse_sia_range(s):
+    """A campaign written as a period ("2026-10-05 to 2026-10-09", "05/10/2026 - 09/10/2026", "5-9 Oct 2026", "du 05 au 09 octobre 2026",
+    "2026-10-05/2026-10-09"): the SIA date is the START of the period. s is already lower case with the French months in English.
+    Anything that is not clearly a period stays NaT (a date is never guessed)."""
+    s = re.sub(r"^(?:from|du|de|le|the)\s+", "", str(s).strip())
+    m = re.fullmatch(r"(\d{4}-\d{2}-\d{2})\s*/\s*(\d{4}-\d{2}-\d{2})", s)
+    if m:
+        return parse_sia_text(m.group(1))
+    # 5-9 oct 2026 / 5 to 9 october 2026 / 05 au 09 octobre 2026: both days in the same month
+    m = re.fullmatch(r"(\d{1,2})\s*(?:-|\u2013|\u2014|to|au)\s*(\d{1,2})\s+([a-z]{3})[a-z\.]*,?\s+(\d{4})", s)
+    if m:
+        try:
+            return pd.Timestamp(pd.to_datetime("%s %s %s" % (m.group(1), m.group(3), m.group(4)), format="%d %b %Y"))
+        except Exception:
+            return pd.NaT
+    parts = re.split(_RANGE_SPLIT, s, maxsplit=1)
+    if len(parts) == 2 and parts[0].strip() and parts[1].strip():
+        a, e = parts[0].strip(), parts[1].strip()
+        t = parse_sia_text(a)
+        if not pd.isna(t):
+            return t
+        ym = re.search(r"(\d{4})\s*$", e)
+        if ym:                                    # "5 oct to 9 nov 2026": the start has no year, it takes the year of the end
+            m = re.fullmatch(r"(\d{1,2})\s+([a-z]{3})[a-z\.]*", a)
+            if m:
+                try:
+                    return pd.Timestamp(pd.to_datetime("%s %s %s" % (m.group(1), m.group(2), ym.group(1)), format="%d %b %Y"))
+                except Exception:
+                    return pd.NaT
     return pd.NaT
 
 
@@ -1650,13 +1685,18 @@ def _pk_prov(x):
     return {"OROMIYA": "OROMIA", "GAMBELA": "GAMBELLA", "GAMBELLA": "GAMBELLA"}.get(k, k)
 
 
-def align_response_names(df, lk, countries=None):
+def align_response_names(df, lk, countries=None, loose=False):
     """Rename a Response to the exact name the lookup uses for the same campaign.
 
     A (country, Response, SIA_date) group is renamed when the Response is not a name of the lookup, and the lookup has,
     for the same country, a round starting within 7 days of the date whose name starts with the Response (or is at least
     90% alike) - only when that is one single lookup name. Example: MLW-2026-02-1_nOPV -> MLW-2026-02-1_nOPV-NID.
-    Only for the countries given. Returns {row index: {set, why, confidence, check}}."""
+    Only for the countries given. Returns {row index: {set, why, confidence, check}}.
+
+    loose=True (the submissions intake only) adds a second step for a Response that looks nothing like the lookup name (a country
+    that wrote MDG-2026-02_bOPV for the campaign the lookup calls MDG-2026-08-01_bOPV): the group is renamed when the lookup has,
+    for the same country, ONE campaign starting within 7 days of the date, with a compatible vaccine and the same country code at the
+    start of its name. Confidence "medium": the change is written in the notes of the file, never silent."""
     import difflib
     out = {}
     names = set(lk["_rk"])
@@ -1679,15 +1719,28 @@ def align_response_names(df, lk, countries=None):
         e = e[days <= 7]
         if e.empty:
             continue
-        e = e[e["_rk"].map(lambda x: x.startswith(r_) or difflib.SequenceMatcher(None, r_, x).ratio() >= 0.90).astype(bool)]
+        e7, tier2 = e, False
+        e = e7[e7["_rk"].map(lambda x: x.startswith(r_) or difflib.SequenceMatcher(None, r_, x).ratio() >= 0.90).astype(bool)]
+        if e.empty and loose:
+            vs = set()
+            if "Vaccine_type" in g.columns:
+                vs = set().union(*[_vset(v) for v in g["Vaccine_type"]])
+            if "_vs" in e7.columns:
+                e = e7.loc[[(not vs) or (not v) or bool(v & vs) for v in e7["_vs"]]]
+            else:
+                e = e7
+            pre = re.match(r"[a-z]+", r_)
+            e = e[e["_rk"].map(lambda x: bool(pre) and bool(re.match(r"[a-z]+", x)) and re.match(r"[a-z]+", x).group(0) == pre.group(0))]
+            tier2 = True
         if e.empty:
             continue
         nm = sorted(set(e["OBR Name"].astype(str)))
         if len(nm) != 1:
             continue
         for i in g.index:
-            out[i] = {"set": {"Response": nm[0]}, "confidence": "high", "check": "",
-                      "why": "name used by the lookup for this round (%s, round starting %s)" %
+            out[i] = {"set": {"Response": nm[0]}, "confidence": "medium" if tier2 else "high", "check": "",
+                      "why": ("the Response of the file is not a campaign of the lookup; %s is the only campaign of the country starting within 7 days of "
+                              "the date (round starting %s)" if tier2 else "name used by the lookup for this round (%s, round starting %s)") %
                              (nm[0], str(e.iloc[0]["Round Start Date"])[:10])}
     return out
 

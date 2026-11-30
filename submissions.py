@@ -1704,7 +1704,7 @@ def prepare_file(path, ctx, prof, template_cols, folder_country=None):
             for i, inf in b.fill_blank_response(dated, ctx.lookup).items():
                 P.at[i, "Response"] = inf["set"]["Response"]
                 notes.add(rowref(P, i), "Response", "", inf["set"]["Response"], inf["why"])
-            for i, inf in b.align_response_names(P[P["SIA_date"].notna()], ctx.lookup, None).items():
+            for i, inf in b.align_response_names(P[P["SIA_date"].notna()], ctx.lookup, None, loose=True).items():
                 old = P.at[i, "Response"]
                 P.at[i, "Response"] = inf["set"]["Response"]
                 notes.add(rowref(P, i), "Response", old, inf["set"]["Response"], inf["why"])
