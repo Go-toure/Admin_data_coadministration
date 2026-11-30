@@ -1984,6 +1984,59 @@ def standardise_country_names(df, geo):
     return out
 
 
+def fill_missing_province(df, geo, live=None):
+    """An EMPTY Province is filled from the district: the geography reference (built from the shapefile) first - the province of that district
+    in that country when the reference gives exactly one -, then a district spelled almost the same (>= 92% alike, one single answer), then
+    the live file (one single province for that district in that country). A district name that belongs to several provinces is left empty
+    (never guessed). Returns {row index: (province, source in words)}."""
+    import difflib
+    out = {}
+    if df is None or df.empty or not {"Country", "Province", "District"} <= set(df.columns):
+        return out
+    empty = df["Province"].map(lambda v: v is None or (isinstance(v, float) and np.isnan(v)) or str(v).strip().lower() in ("", "nan", "none", "na", "n/a", "-"))
+    empty &= df["District"].notna() & (df["District"].astype(str).str.strip() != "")
+    if not empty.any():
+        return out
+    ck, dk = df["Country"].map(_qcountry), df["District"].map(_qn)
+    live_map = None
+    cache = {}
+    for i in df.index[empty]:
+        key = (ck[i], dk[i])
+        if key not in cache:
+            ans = None
+            if geo is not None and len(geo):
+                g = geo[geo["c_key"] == key[0]]
+                provs = sorted(set(g.loc[g["d_key"] == key[1], "province"]))
+                if len(provs) == 1:
+                    ans = (provs[0], "geography reference (shapefile): district %s" % df.at[i, "District"])
+                elif not provs:
+                    near = difflib.get_close_matches(key[1], list(g["d_key"].unique()), n=2, cutoff=0.92)
+                    if len(near) == 1:
+                        provs = sorted(set(g.loc[g["d_key"] == near[0], "province"]))
+                        if len(provs) == 1:
+                            ans = (provs[0], "geography reference (shapefile): district written almost like %s" % near[0])
+                    if ans is None and len(key[1]) >= 4:
+                        # a district written with a qualifier (MZIMBA-NORTH, LILONGWE CITY ...) or the reference's one with it: whole words only
+                        part = [d_ for d_ in g["d_key"].unique() if len(d_) >= 4 and (key[1].startswith(d_ + " ") or d_.startswith(key[1] + " "))]
+                        provs = sorted(set(g.loc[g["d_key"].isin(part), "province"]))
+                        if part and len(provs) == 1:
+                            ans = (provs[0], "geography reference (shapefile): district name shares its first word(s) with %s" % part[0])
+            if ans is None and live is not None and len(live):
+                if live_map is None:
+                    lv = live[["Country", "Province", "District"]].dropna()
+                    lv = lv[lv["Province"].astype(str).str.strip() != ""]
+                    live_map = {}
+                    for c_, p_, d_ in zip(lv["Country"].map(_qcountry), lv["Province"], lv["District"].map(_qn)):
+                        live_map.setdefault((c_, d_), set()).add(p_)
+                ps = live_map.get(key)
+                if ps and len(ps) == 1:
+                    ans = (next(iter(ps)), "live file: the province of this district")
+            cache[key] = ans
+        if cache[key]:
+            out[i] = cache[key]
+    return out
+
+
 def fix_province_spelling(df, geo):
     """A province that is the same name as an Admin1 of the geography reference written differently (spaces, accents, punctuation,
     filler words: MAI NDOMBE = MAINDOMBE, PROVINCIA DE NAMPULA = NAMPULA, WADIFIRA = WADI FIRA, RS 3 = RS3) gets the reference's

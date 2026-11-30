@@ -1532,6 +1532,17 @@ def prepare_file(path, ctx, prof, template_cols, folder_country=None):
     totals = np.zeros(len(P), bool)
     for c in ("Country", "Province", "District"):
         totals |= P[c].map(lambda v: isinstance(v, str) and bool(re.match(r"^\s*(grand\s+)?total\b", v, re.I))).values
+    # the summary line of a template that has no "TOTAL" in a column we read: the same text (MAL, the country name, 0) in the district and in four or more other text cells, and no province
+    if "District" in raw.columns and "Province" in raw.columns:
+        try:
+            dist_ = raw["District"].map(lambda v: "" if is_empty(v) else str(v).strip())
+            cand_ = np.where(dist_.map(lambda t_: t_ != "").values & raw["Province"].map(is_empty).values)[0]
+            txt_ = [c for c in raw.columns if c not in ("_src_row", "_sheet", "District", "Province", "Country")]
+            for k_ in cand_:
+                if sum(1 for c in txt_ if not is_empty(raw[c].iat[k_]) and str(raw[c].iat[k_]).strip() == dist_.iat[k_]) >= 4:
+                    totals[k_] = True
+        except Exception:
+            pass
     for i in np.where(totals & ~empty_line)[0]:
         det["excluded"].append({"Row_in_file": rowref(P, i), "Reason": "a total line, not a record"})
     P = P[~empty_line & ~totals].reset_index(drop=True)
@@ -1589,6 +1600,13 @@ def prepare_file(path, ctx, prof, template_cols, folder_country=None):
             align_districts(P, ctx, notes)
         except Exception as e:
             det.setdefault("warnings", []).append("District spelling check failed: %s" % e)
+    # an empty province: the province of the district (geography reference built from the shapefile, then the live file); never guessed when the name is in several provinces
+    try:
+        for i, (prov, src) in b.fill_missing_province(P, ctx.geo, ctx.live).items():
+            notes.add(rowref(P, i), "Province", "", prov, "empty province filled from the " + src)
+            P.at[i, "Province"] = prov
+    except Exception as e:
+        det.setdefault("warnings", []).append("Province filling failed: %s" % e)
     # vaccine and round, in the spelling of the live file
     vmap = {cn(v): v for v in prof["values"].get("Vaccine_type", ())}
     for i, v in P["Vaccine_type"].items():
