@@ -921,6 +921,11 @@ def main():
                 n_ok = int(gc_[kept_].notna().sum())
                 print("AFROGDB codes: %d of %d records have a geo_code (%.1f%%); %d name(s) not found" %
                       (n_ok, int(kept_.sum()), 100.0 * n_ok / max(int(kept_.sum()), 1), len(gun)), flush=True)
+                miss_ = np.asarray(kept_) & gc_.isna().to_numpy()
+                if miss_.any():                       # where the records without a geo_code are, so a crosswalk decision can be asked for
+                    by_c = df.loc[miss_, "Country"].value_counts()
+                    print("AFROGDB codes: records without a geo_code by country: " + ", ".join("%s %d" % (k, v) for k, v in by_c.head(8).items()) +
+                          (" ..." if len(by_c) > 8 else "") + " (names in afrogdb_unmatched.csv: add a decision to AFRO-Geo-Reference/reference/crosswalk_manual.csv)", flush=True)
                 try:
                     gun.to_csv(os.path.join(rev_dir, "afrogdb_unmatched.csv"), index=False, encoding="utf-8-sig")
                 except Exception as e:
