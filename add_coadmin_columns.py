@@ -2140,7 +2140,7 @@ def afrogdb_codes(df, ref, extended=True):
                     elif r.std_district == r.std_district and r.std_district is not None:
                         status, code = ("crosswalk" if dec == "ok" else "crosswalk (auto)"), None
         if extended and status in ("unmatched", "ambiguous"):         # manual, Ethiopia woreda -> zone, relaxed, old shape, name similarity
-            r = ref["xe"].get((ck0, pk, dk))
+            r = ref["xe"].get((ck0, pk, dk)) or ref["xe"].get((ck0, "", dk))      # a decision written without a province applies in any province
             if r is not None:
                 if r.method == "no shape":
                     status, code = "no shape", None
