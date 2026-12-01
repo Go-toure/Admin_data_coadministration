@@ -3649,6 +3649,182 @@ def pending(out_root, nodata, days=PENDING_DAYS, since="2025-01-01", today=None,
     return out
 
 
+DUE_DAYS = 14          # the timely-reporting target of the executive review (CFG$delay_max_days): a round that started more than this many days ago is Due
+
+
+def _dnorm(x):
+    """District name made comparable (accents, separators and words like District / Zone ignored): the same rule as normd() of the executive review."""
+    import unicodedata
+    s = unicodedata.normalize("NFKD", str(x)).encode("ascii", "ignore").decode().upper()
+    s = re.sub(r"\b(DISTRICT|DS|HEALTH|ZONE|COMMUNE|COUNCIL|CITY|TOWN|MUNICIPALITY|MUNICIPAL)\b", " ", s)
+    return re.sub(r"[^A-Z0-9]", "", s)
+
+
+def pending_scope(live, scope, legacy=None, today=None, due_days=DUE_DAYS, since="2025-01-01", recent_days=90, alias_days=21, alias_share=0.5):
+    """PENDING ADMIN DATA, as the executive review counts it (one definition for the review and for the Operations Center). `live` is the live admin file (text columns
+    Country, Response, Round_Add, SIA_date, District and, when present, geo_code and TotalNbrVaccPolio); `scope` is scope_.csv (districts planned per round, with geo_code and the
+    on-hold / test flags); `legacy` is the result of pending() (the lookup view), used for what the scope cannot say.
+    A round of the scope that started (on or after `since`, not in the future) is PENDING when at least one of its districts has no admin record with a vaccinated figure.
+    A district is its geo_code when there is one (a district the scope lists twice, under its old and its new name, counts once), else its name made comparable.
+    Rounds on hold, and test campaigns, with no admin record at all were not implemented: they are not pending. A round with nothing under its own campaign code but records of the
+    same country within `alias_days` days of its start, at least `alias_share` of whose districts are in its scope, is read as reported under another code (an integrated campaign).
+    Status: Due = the round started more than `due_days` days ago; Not due = it started within `due_days` days; a round that started more than `recent_days` days ago and is
+    still not complete is old: 'Old: confirm closed' (a person says whether it took place); 'To check: district names differ' when more than a quarter of the admin districts of the round
+    are not in its scope. Lookup rounds that have no round in the scope (or that need a decision on the data) are added from `legacy` with their own status.
+    Returns {'Pending_review': one row per round, 'Pending_districts': one row per pending district of the rounds shown as Due or Not due, 'Held_not_pending': rounds on hold,
+    'Older_partial': rounds that started more than `recent_days` days ago, partly received (reference, not pending)}."""
+    cols = ["Country", "Campaign", "Round", "Vaccines", "Planned_start", "Days_since_start", "Status", "Detail", "Districts_in_scope", "Districts_reported", "Districts_pending",
+            "Days_overdue", "Days_to_due", "Live_file", "Source", "Next_step"]
+    empty = {"Pending_review": pd.DataFrame(columns=cols), "Pending_districts": pd.DataFrame(columns=["Country", "Campaign", "Round", "Province", "District", "Status"]),
+             "Held_not_pending": pd.DataFrame(columns=["Country", "Campaign", "Round", "Planned_start", "Why"]),
+             "Older_partial": pd.DataFrame(columns=["Country", "Campaign", "Round", "Planned_start", "Days_since_start", "Districts_in_scope", "Districts_reported", "Districts_pending"])}
+    today = pd.Timestamp(today) if today else pd.Timestamp(dt.date.today())
+    today = today.normalize()
+    ck = lambda x: str(x).strip().upper()
+    rk = lambda x: re.sub(r"[^A-Z0-9]", "", str(x).upper())
+    rnum = lambda x: (int(re.search(r"(\d+)", str(x)).group(1)) if re.search(r"(\d+)", str(x)) else None)
+    need_s = {"country", "response", "roundNumber", "round_start_date", "district"}
+    need_l = {"Country", "Response", "Round_Add", "SIA_date", "District"}
+    rows, older = [], []
+    closed = set()
+    if legacy is not None and legacy.get("Closed") is not None and len(legacy["Closed"]):
+        closed = {str(x).strip().upper() for x in legacy["Closed"]["Round"]}        # rounds a person closed (pending_register.json): COUNTRY|campaign|Round n
+    if scope is not None and live is not None and len(scope) and need_s <= set(scope.columns) and need_l <= set(live.columns):
+        S = pd.DataFrame({"c": scope["country"].map(ck), "r": scope["response"].map(rk), "resp": scope["response"], "n": scope["roundNumber"].map(rnum), "rl": scope["roundNumber"],
+                          "start": pd.to_datetime(scope["round_start_date"].astype(str).str[:10], errors="coerce"),
+                          "prov": scope["province"] if "province" in scope.columns else "", "dist": scope["district"],
+                          "vac": scope["vaccine.type"] if "vaccine.type" in scope.columns else ""})
+
+        def flag(name):
+            return scope[name].astype(str).str.strip().str.lower().isin(["true", "1", "yes"]) if name in scope.columns else pd.Series(False, index=scope.index)
+        S["hold"] = (flag("round_on_hold") | flag("campaign_on_hold")).values
+        S["test"] = flag("is_test").values
+        g_ = scope["geo_code"].fillna("").astype(str).str.strip() if "geo_code" in scope.columns else pd.Series("", index=scope.index)
+        S["g"] = g_.values
+        S["dn"] = S["dist"].map(_dnorm)
+        S["k"] = np.where(S["g"] != "", S["g"], "~" + S["dn"])
+        S = S[S["start"].notna() & S["n"].notna() & (S["start"] >= pd.Timestamp(since)) & (S["start"] <= today)]
+        L = pd.DataFrame({"c": live["Country"].map(ck), "r": live["Response"].map(rk), "n": live["Round_Add"].map(rnum),
+                          "d": pd.to_datetime(live["SIA_date"].astype(str).str[:10], errors="coerce"), "dn": live["District"].map(_dnorm),
+                          "g": live["geo_code"].fillna("").astype(str).str.strip() if "geo_code" in live.columns else "",
+                          "v": (pd.to_numeric(live["TotalNbrVaccPolio"], errors="coerce").notna() if "TotalNbrVaccPolio" in live.columns else True)})
+        L = L[L["r"] != ""]
+        skeys = set(zip(S["c"], S["r"], S["n"]))
+        lg = {}                                  # (country, campaign, round) -> {'geo': geo codes, 'name': names, 'vgeo', 'vname': those with a vaccinated figure, 'min': first date}
+        for key, g in L.groupby(["c", "r", "n"], dropna=False):
+            ge, nm = g[g["g"] != ""], g
+            lg[key] = {"geo": set(ge["g"]), "name": set(nm["dn"]), "vgeo": set(ge.loc[ge["v"], "g"]), "vname": set(nm.loc[nm["v"], "dn"]), "min": g["d"].min(),
+                     "pairs": list(g[["g", "dn"]].drop_duplicates().itertuples(index=False, name=None))}
+        for (c, r, n), g in S.groupby(["c", "r", "n"]):
+            start = g["start"].min()
+            first = g.iloc[0]
+            if "%s|%s|%s" % (c, str(first["resp"]).strip().upper(), str(first["rl"]).strip().upper()) in closed:
+                continue
+            hold = bool(g["hold"].any() or g["test"].any())
+            sd = g.drop_duplicates("k")
+            own = lg.get((c, r, n))
+            via = ""
+            if own is None:
+                best, hit_best = None, 0
+                for (c2, r2, n2), o in lg.items():
+                    if c2 != c or (c2, r2, n2) in skeys or pd.isna(o["min"]) or abs((o["min"] - start).days) > alias_days:
+                        continue
+                    hits = len(o["name"] & set(sd["dn"])) + len(o["geo"] & set(sd["g"][sd["g"] != ""]))
+                    if o["name"] and hits / max(len(o["name"]), 1) >= alias_share and hits > hit_best:
+                        best, hit_best = o, hits
+                        via = "%s Rnd%s" % (r2, n2)
+                own = best
+            if own is None and hold:
+                rows.append(("held", c, first["resp"], first["rl"], start, "round on hold" if g["hold"].any() else "test campaign", None))
+                continue
+            own = own or {"geo": set(), "name": set(), "vgeo": set(), "vname": set(), "pairs": []}
+            ok = sd["g"].isin(own["vgeo"]) & (sd["g"] != "") | sd["dn"].isin(own["vname"])
+            dup = pd.Series(False, index=sd.index)             # a district without geo_code whose name is the short form of a reported district (Jamba / Jamba Mineira): the scope lists it twice
+            rep_names = list(sd.loc[ok, "dn"])
+            for i_ in sd.index[(~ok) & (sd["g"] == "") & (sd["dn"].str.len() >= 4)]:
+                if any(o_ != sd.at[i_, "dn"] and (o_.startswith(sd.at[i_, "dn"]) or o_.endswith(sd.at[i_, "dn"])) for o_ in rep_names):
+                    dup[i_] = True
+            sd = sd[~dup]
+            ok = ok[~dup]
+            n_scope, n_rep = len(sd), int(ok.sum())
+            n_pend = n_scope - n_rep
+            sg, sn = set(sd["g"][sd["g"] != ""]), set(sd["dn"])
+            extra = sum(1 for g_, n_ in own.get("pairs", ()) if not ((g_ and g_ in sg) or n_ in sn))      # admin districts of the round that are not districts of its scope
+            mismatch = extra / max(n_rep + extra, 1) > 0.25 and bool(own["name"])
+            days = int((today - start).days)
+            if n_pend == 0:
+                continue
+            if days > recent_days:
+                if n_rep:
+                    older.append({"Country": c, "Campaign": first["resp"], "Round": first["rl"], "Planned_start": start.strftime("%Y-%m-%d"), "Days_since_start": days,
+                                  "Districts_in_scope": n_scope, "Districts_reported": n_rep, "Districts_pending": n_pend})
+                    continue
+                status, detail = "Old: confirm closed", "nothing received"
+            elif mismatch:
+                status, detail = "To check: district names differ", "the admin file has %d district name(s) that are not in the scope of the round" % extra
+            else:
+                status, detail = ("Due" if days > due_days else "Not due"), ("Partly received" if n_rep else "Not yet received")
+            rows.append(("round", c, first["resp"], first["rl"], start, status, dict(
+                vac=first["vac"], days=days, detail=detail, n_scope=n_scope, n_rep=n_rep, n_pend=n_pend, via=via,
+                pend=sd.loc[~ok, ["prov", "dist"]].values.tolist())))
+    pr, pdst, held = [], [], []
+    keys_in_scope = set()
+    for kind, c, resp, rl, start, status, x in rows:
+        if kind == "held":
+            held.append({"Country": c, "Campaign": resp, "Round": rl, "Planned_start": start.strftime("%Y-%m-%d"), "Why": status})
+            continue
+        keys_in_scope.add((c, rk(resp), rnum(rl)))
+        nxt = {"Due": "Ask the country for the admin data of the districts still missing (more than %d days since the start)" % due_days,
+               "Not due": "Within the %d-day reporting period: watch" % due_days,
+               "Old: confirm closed": "Started more than %d days ago and still not complete: confirm with the country whether the round took place (close it in the register) or ask for the data" % recent_days,
+               "To check: district names differ": "Align the district names of the admin file with the scope (the data are probably there under other spellings)"}.get(status, "")
+        pr.append({"Country": c, "Campaign": resp, "Round": rl, "Vaccines": x["vac"], "Planned_start": start.strftime("%Y-%m-%d"), "Days_since_start": x["days"], "Status": status,
+                   "Detail": x["detail"] + ((" (reported under %s)" % x["via"]) if x["via"] else ""), "Districts_in_scope": x["n_scope"], "Districts_reported": x["n_rep"],
+                   "Districts_pending": x["n_pend"], "Days_overdue": max(x["days"] - due_days, 0) if status == "Due" else "", "Days_to_due": max(due_days - x["days"], 0) if status == "Not due" else "",
+                   "Live_file": "districts with records: %d of %d" % (x["n_rep"], x["n_scope"]), "Source": "scope", "Next_step": nxt})
+        if status in ("Due", "Not due"):
+            for p_, d_ in x["pend"]:
+                pdst.append({"Country": c, "Campaign": resp, "Round": rl, "Province": p_, "District": d_, "Status": status})
+    # the lookup view: what the scope cannot say
+    all_scope = set()
+    if scope is not None and len(scope) and {"country", "response", "roundNumber"} <= set(scope.columns):
+        all_scope = set(zip(scope["country"].map(ck), scope["response"].map(rk), scope["roundNumber"].map(rnum)))
+    for sheet, label in (("Pending_now", None), ("Not_yet_due", None), ("Check_other_name", "To check: other campaign name"), ("Date_differs_in_live", "Other date in live"),
+                         ("Received_not_in_live", "Received, not in live")):
+        df = (legacy or {}).get(sheet)
+        if df is None or not len(df):
+            continue
+        for _, r in df.iterrows():
+            key = (ck(r["Country"]), rk(r["Campaign"]), rnum(r["Round"]))
+            if label is None and key in all_scope:
+                continue                              # the scope has this round: it is counted above (or it is on hold, or complete)
+            start = pd.to_datetime(str(r["Planned_start"])[:10], errors="coerce")
+            days = int((today - start).days) if pd.notna(start) else None
+            if label is None:
+                status = "Old: confirm closed" if (days is not None and days > recent_days) else "Not in scope yet"
+                detail = "nothing received; the round is not in the scope file"
+                nxt = ("The lookup lists this round but the scope has no districts for it: add it to the scope, or close it if it did not take place" if status == "Not in scope yet"
+                       else "Old lookup round with no data and no scope: confirm whether it took place (close it in the register) or ask the country")
+            else:
+                status, detail, nxt = label, str(r.get("Status", "")), str(r.get("Next_step", ""))
+            pr.append({"Country": ck(r["Country"]), "Campaign": r["Campaign"], "Round": r["Round"], "Vaccines": r.get("Vaccines", ""), "Planned_start": str(r["Planned_start"])[:10],
+                       "Days_since_start": days if days is not None else "", "Status": status, "Detail": detail, "Districts_in_scope": "", "Districts_reported": "", "Districts_pending": "",
+                       "Days_overdue": "", "Days_to_due": "", "Live_file": r.get("Live_file", ""), "Source": "lookup", "Next_step": nxt})
+    order = {"Due": 0, "Not due": 1, "To check: district names differ": 2, "To check: other campaign name": 3, "Other date in live": 4, "Received, not in live": 5, "Not in scope yet": 6, "Old: confirm closed": 7}
+    out = dict(empty)
+    if pr:
+        df = pd.DataFrame(pr, columns=cols)
+        df["_o"] = df["Status"].map(order).fillna(9)
+        out["Pending_review"] = df.sort_values(["_o", "Planned_start"], ascending=[True, False]).drop(columns="_o").reset_index(drop=True)
+    if pdst:
+        out["Pending_districts"] = pd.DataFrame(pdst).sort_values(["Country", "Campaign", "Round", "Province", "District"]).reset_index(drop=True)
+    if older:
+        out["Older_partial"] = pd.DataFrame(older).sort_values(["Country", "Planned_start"]).reset_index(drop=True)
+    if held:
+        out["Held_not_pending"] = pd.DataFrame(held).sort_values(["Country", "Planned_start"]).reset_index(drop=True)
+    return out
+
+
 def _scope_index(live, scope, ck):
     """Districts of the live records per (country, campaign, round, date) and the districts the scope plans per (country, campaign, round, start date).
     A district is its geo_code when there is one, else its upper-case name. Returns (live index, scope index) or (None, None) when either is missing."""

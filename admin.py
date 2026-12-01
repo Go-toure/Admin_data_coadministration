@@ -63,6 +63,8 @@ DEFAULTS = {
     "corrections_file": "workspace/corrections.csv",   # corrections a person decided; the build applies them (a cell changes only while it holds the value in Found)
     "pending_days": 15,                       # a lookup round with no admin data in the live file this many days after its start is marked pending (submissions pending)
     "pending_since": "2025-01-01",            # rounds that started before this date are old gaps (reference sheet), not pending
+    "pending_due_days": 14,                   # Pending_review (the same definition as the executive review): a started round with districts still missing is Due when it started more than this many days ago, else Not due
+    "pending_old_days": 90,                   # ... and a round still incomplete after this many days is 'Old: confirm closed' (or listed as older partial), not pending
     "submissions_max_mb": 60,                 # a file of the submissions folder larger than this is not copied
     "build_extra_args": [],
     "max_row_drop_pct": 2.0,
@@ -1509,6 +1511,18 @@ def write_pending(sm, builder, ctx, out_root):
     days, since = int(S.get("pending_days") or 15), str(S.get("pending_since") or "2025-01-01")
     res = sm.pending(out_root, nodata, days=days, since=since, update=True, source="the live file (%s) and the lookup of this run" % ctx.live_label, live=ctx.live)
     scope = read_scope()
+    # the same definition as the executive review: districts of the scope with no admin record, Due / Not due; the lookup view above stays for the follow-up register and the country feedback
+    try:
+        ps = sm.pending_scope(ctx.live, scope, legacy=res, since=since, due_days=int(S.get("pending_due_days") or 14), recent_days=int(S.get("pending_old_days") or 90))
+        res = {"Read_me": res["Read_me"], **ps, **{k: v for k, v in res.items() if k != "Read_me"}}
+        res["Read_me"] = pd.concat([res["Read_me"], pd.DataFrame({"Pending admin data": [
+            "PENDING_REVIEW (the list the Pending admin data tab shows, the same definition as the executive review): a round of the scope (scope_.csv) that started is pending when at least one of its districts has no admin record with a vaccinated figure "
+            "(a district is its geo_code, so a district listed twice counts once). Due = the round started more than %d days ago, Not due = within %d days. A round still incomplete after %d days is 'Old: confirm closed' (nothing received) "
+            "or goes to Older_partial. Rounds on hold and test campaigns with no admin record are not pending (Held_not_pending). Pending_districts lists the districts still missing. Lookup rounds that have no round in the scope keep their own status "
+            "(Not in scope yet, Old: confirm closed, To check, Other date in live, Received, not in live). The older lookup sheets (Pending_now ...) stay for the follow-up register and the country feedback." % (
+                int(S.get("pending_due_days") or 14), int(S.get("pending_due_days") or 14), int(S.get("pending_old_days") or 90))]})], ignore_index=True)
+    except Exception as ex:
+        log("pending admin data: the scope view could not be built (%s): the lookup view only." % ex)
     accepted = []
     li_new, li_old = sm.lookup_issues(cc[0], ctx.lookup, since=since, ckey=builder._lkc, rkey=builder._rk, live=ctx.live, scope=scope, accepted=accepted)
     res["Lookup_issues"], res["Lookup_issues_older"] = li_new, li_old
@@ -1525,6 +1539,11 @@ def write_pending(sm, builder, ctx, out_root):
                 ws.column_dimensions[col[0].column_letter].width = min(max(10, w + 2), 70)
     pn, rn_ = res["Pending_now"], res["Received_not_in_live"]
     print("(%d more round(s) have live records of the country near the start date: sheet Check_other_name, they are not asked of the country until checked.)" % len(res["Check_other_name"]))
+    pv_ = res.get("Pending_review")
+    if pv_ is not None and len(pv_):
+        vc_ = pv_["Status"].value_counts()
+        print("\nPending admin data, as the executive review counts it: %d Due, %d Not due, %d to check (district names), %d old to confirm closed, %d not in the scope yet, %d received not in live (sheet Pending_review)." % (
+            vc_.get("Due", 0), vc_.get("Not due", 0), vc_.get("To check: district names differ", 0), vc_.get("Old: confirm closed", 0), vc_.get("Not in scope yet", 0), vc_.get("Received, not in live", 0)))
     print("\nPending admin data (no records in the live file %d days after the round start, rounds since %s): %d round(s) with nothing received in %d country(ies); "
           "%d more received in a submitted file but not in the live file yet; %d resolved since the register started; %d not yet due." % (
               days, since, len(pn), pn["Country"].nunique() if len(pn) else 0, len(rn_), len(res["Resolved"]), len(res["Not_yet_due"])))
