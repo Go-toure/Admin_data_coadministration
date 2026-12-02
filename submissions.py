@@ -2784,7 +2784,7 @@ def folder_country_of(rel_path, geo, b):
 
 
 # ---- incremental inspection: the result of a file is kept while nothing it depends on changed ----------------------------------------------
-CACHE_VERSION = 3
+CACHE_VERSION = 4
 
 
 def _frame_hash(df):
@@ -2795,23 +2795,91 @@ def _frame_hash(df):
         return None
 
 
-def inspect_context_key(ctx, template_cols, out_root, files):
-    """Everything an inspection result depends on besides the file itself: the engine code, the live file, the lookup, the geo reference, the learned headers, the
-    campaign hints, the held records closed by a person, and the call-in / eTally files of the folder. None when one part cannot be fingerprinted."""
-    parts = [str(CACHE_VERSION), "day:" + dt.date.today().isoformat()]      # some checks depend on today's date
+def _sig(prints, upto=None):
+    """(rows, last row label, sum of the row hashes) of a slice of a table; the same rows in the same places give the same signature. With `upto`, only the rows up to that label."""
+    if not prints:
+        return (0, -1, 0)
+    lab, h = prints
+    if upto is not None:
+        m = lab <= upto
+        lab, h = lab[m], h[m]
+    if not len(lab):
+        return (0, -1, 0)
+    return (int(len(lab)), int(lab.max()), int(np.sum(h, dtype=np.uint64)))
+
+
+def _slice_prints(df, keys):
+    """{key: (row labels, 64-bit hash of every row: its content and its place)} of a table cut by `keys`; None when the table cannot be fingerprinted."""
+    try:
+        h = pd.util.hash_pandas_object(df.astype(str), index=True).values
+        lab = np.asarray(df.index, dtype=np.int64)
+        out = {}
+        for k, ix in pd.Series(np.arange(len(df))).groupby(np.asarray(keys, dtype=object)).indices.items():
+            out[k] = (lab[ix], h[ix])
+        return out
+    except Exception:
+        return None
+
+
+def inspect_dynamic_context(ctx):
+    """What an inspection result depends on that changes at every publish, cut by country: the live records and the lookup rows. A file's result only depends on the countries
+    it holds, so a publish that adds records of Nigeria does not make the files of Chad be read again. None when it cannot be fingerprinted (then every file is read)."""
+    b = ctx.builder
+    qc = getattr(b, "_qcountry", None) or (lambda x: str(x).strip().upper())
+    lc = getattr(b, "_lkc", None) or (lambda x: str(x).strip().upper())
+    dyn = {"live": {}, "lookup": {}, "lookup_ck": False, "qc": qc, "lc": lc}
+    if ctx.live is not None and len(ctx.live):
+        if "Country" not in ctx.live.columns:
+            return None
+        dyn["live"] = _slice_prints(ctx.live, ctx.live["Country"].map(qc).astype(str).values)
+        if dyn["live"] is None:
+            return None
+    if ctx.lookup is not None and len(ctx.lookup):
+        lk = ctx.lookup.reset_index(drop=True)
+        dyn["lookup_ck"] = "_ck" in lk.columns
+        dyn["lookup"] = _slice_prints(lk, (lk["_ck"].astype(str) if dyn["lookup_ck"] else pd.Series(["*"] * len(lk))).values)
+        if dyn["lookup"] is None:
+            return None
+    return dyn
+
+
+def _prof_sig(prof):
+    """The rules learnt from the live file (columns, the values a column may take, the defaults ...): they change rarely, and only then do all results need to be read again."""
+    def norm(x):
+        if isinstance(x, dict):
+            return {str(k): norm(v) for k, v in sorted(x.items(), key=lambda kv: str(kv[0]))}
+        if isinstance(x, (set, frozenset)):
+            return sorted(map(str, x))
+        if isinstance(x, (list, tuple)):
+            return [norm(v) for v in x]
+        return x if isinstance(x, (int, float, bool, type(None))) else str(x)
+    return hashlib.sha256(json.dumps(norm(prof), sort_keys=True, default=str).encode("utf-8")).hexdigest()[:16]
+
+
+def inspect_context_key(ctx, template_cols, out_root, files, prof=None):
+    """Everything an inspection result depends on besides the file itself and the records of its own countries: the engine code, the geo reference, the rules learnt from the live
+    file, how the live file numbers the rounds, the learned headers, the campaign hints, the held records closed by a person, and the call-in / eTally files of the folder.
+    (The live records and the lookup rows of the file's countries are `inspect_dynamic_context`; today's date matters only for a file with dates ahead of it, see `_deps_ok`.)
+    None when one part cannot be fingerprinted."""
+    parts = [str(CACHE_VERSION)]
     for mod in (Path(__file__), Path(getattr(ctx.builder, "__file__", "") or "")):
         try:
             parts.append(sha256_of(mod))
         except OSError:
             return None
-    for name, df in (("live", ctx.live), ("lookup", ctx.lookup), ("geo", ctx.geo)):
-        if df is None:
-            parts.append(name + ":none")
-            continue
-        hh = _frame_hash(df)
+    if ctx.geo is None:
+        parts.append("geo:none")
+    else:
+        hh = _frame_hash(ctx.geo)
         if hh is None:
             return None
-        parts.append("%s:%s:%s" % (name, len(df), hh))
+        parts.append("geo:%s:%s" % (len(ctx.geo), hh))
+    if prof is not None:
+        parts.append("prof:" + _prof_sig(prof))
+    try:
+        parts.append("roff:%s" % round_offsets(ctx)["common"])
+    except Exception:
+        parts.append("roff:?")
     parts.append("cols:" + "|".join(map(str, template_cols)))
     parts.append("syn:" + json.dumps(sorted(SYNONYMS.items())))
     parts.append("hints:" + json.dumps(getattr(ctx, "_campaign_hints", {}), sort_keys=True, default=str))
@@ -2826,14 +2894,58 @@ def inspect_context_key(ctx, template_cols, out_root, files):
     return hashlib.sha256("\n".join(parts).encode("utf-8")).hexdigest()[:24]
 
 
+def _make_deps(dyn, s, fc, P, today):
+    """What this result depends on, to check it later: the live records and the lookup rows of the countries of the file, the date of the check, and the latest date in the file."""
+    names = [x.strip() for x in str(s.get("countries") or "").split(",") if x.strip()]
+    if fc:
+        names.append(fc)
+    live_k = sorted({str(dyn["qc"](x)) for x in names})
+    lk_k = (sorted({str(dyn["lc"](x)) for x in names}) if dyn["lookup_ck"] else ["*"]) if names else []
+    md = None
+    if P is not None:
+        for c in ("SIA_date", "Date_Report"):
+            if c in P.columns:
+                try:
+                    v = pd.to_datetime(P[c], errors="coerce").max()
+                except Exception:
+                    v = pd.NaT
+                if not pd.isna(v) and (md is None or v.strftime("%Y-%m-%d") > md):
+                    md = v.strftime("%Y-%m-%d")
+    return {"live": {k: _sig(dyn["live"].get(k)) for k in live_k}, "lookup": {k: _sig(dyn["lookup"].get(k)) for k in lk_k}, "day": today, "max_date": md,
+            # a file with nothing new and no possible duplicate stays valid when other records are only ADDED after the last one it knew (its records are already in the live file)
+            "appendable": bool(not s.get("new") and not s.get("possible_dup"))}
+
+
+def _deps_ok(deps, dyn, today):
+    """Is a saved result still right? 'same' (nothing it depends on changed), 'appended' (only records were added after the last one it knew, and it has nothing new) or '' (read again)."""
+    if not deps or dyn is None:
+        return ""
+    # the check depends on today's date only for dates ahead of the day it was made
+    if deps.get("day") != today and deps.get("max_date") and deps["max_date"] > deps["day"]:
+        return ""
+    for k, sg in deps.get("lookup", {}).items():
+        if _sig(dyn["lookup"].get(k)) != tuple(sg):
+            return ""
+    how = "same"
+    for k, sg in deps.get("live", {}).items():
+        sg = tuple(sg)
+        if _sig(dyn["live"].get(k)) == sg:
+            continue
+        if deps.get("appendable") and sg[0] > 0 and _sig(dyn["live"].get(k), upto=sg[1]) == sg:
+            how = "appended"
+            continue
+        return ""
+    return how
+
+
 def _cache_file(out_root, ctx_key, h, rel, fc):
     k = hashlib.sha256(("%s|%s|%s|%s" % (ctx_key, h, rel, fc or "")).encode("utf-8")).hexdigest()[:24]
     return Path(out_root) / "_inspect_cache" / (k + ".pkl")
 
 
-def _cache_load(out_root, ctx_key, h, rel, fc):
+def _cache_load(out_root, ctx_key, h, rel, fc, dyn=None, today=None):
     import pickle
-    if not ctx_key:
+    if not ctx_key or dyn is None:
         return None
     f = _cache_file(out_root, ctx_key, h, rel, fc)
     try:
@@ -2841,6 +2953,10 @@ def _cache_load(out_root, ctx_key, h, rel, fc):
             c = pickle.load(fh)
     except Exception:
         return None
+    how = _deps_ok(c.get("deps"), dyn, today or dt.date.today().isoformat())
+    if not how:
+        return None
+    c["_reuse"] = how
     for key in ("prepared", "clean_p"):                 # the files the result points to must still be there
         if c.get(key) and not (Path(out_root) / c[key]).is_file():
             return None
@@ -2927,18 +3043,21 @@ def inspect_folder(ctx, folder, out_root, template_cols, log=print):
     seen_hashes = set()
     now = dt.datetime.now().strftime("%Y-%m-%d %H:%M")
     use_cache = os.environ.get("OPS_NO_INSPECT_CACHE", "") not in ("1", "true", "yes")
-    ctx_key = inspect_context_key(ctx, template_cols, out_root, files) if use_cache else None
+    today_iso = dt.date.today().isoformat()
+    dyn = inspect_dynamic_context(ctx) if use_cache else None
+    ctx_key = inspect_context_key(ctx, template_cols, out_root, files, prof=prof) if (use_cache and dyn is not None) else None
     if use_cache and not ctx_key:
         log("The inspection results cannot be reused this time (a part of the context could not be fingerprinted): every file is read.")
-    n_reused, cache_names = 0, set()
+    n_reused, n_appended, cache_names = 0, 0, set()
     for n_file, (p, rel) in enumerate(files, 1):
         h = sha256_of(p)
         seen_hashes.add(h)
         old = ledger["files"].get(h)
         fc = folder_country_of(rel, ctx.geo, ctx.builder)
-        cached = _cache_load(out_root, ctx_key, h, rel, fc)
+        cached = _cache_load(out_root, ctx_key, h, rel, fc, dyn, today_iso)
         if cached is not None:
             n_reused += 1
+            n_appended += cached.get("_reuse") == "appended"
             cache_names.add(_cache_file(out_root, ctx_key, h, rel, fc).name)
             log("  [%d/%d] unchanged since the last inspection, result reused: %s" % (n_file, len(files), rel))
             s, det = cached["s"], cached["det"]
@@ -2984,7 +3103,7 @@ def inspect_folder(ctx, folder, out_root, template_cols, log=print):
                 _cache_save(out_root, ctx_key, h, rel, fc, {
                     "s": s, "det": {k: v for k, v in det.items() if k != "_builder"}, "prepared": prepared, "clean_p": clean_p, "clean_n": clean_n, "held_n": held_n,
                     "tally": (getattr(ctx, "_tallies", {}) or {}).get(h), "records": (getattr(ctx, "_file_records", {}) or {}).get(h),
-                    "gaps": list((getattr(ctx, "_lookup_gaps", None) or [])[n_gaps0:])})
+                    "gaps": list((getattr(ctx, "_lookup_gaps", None) or [])[n_gaps0:]), "deps": _make_deps(dyn, s, fc, P, today_iso)})
         e = old or {"decision": None, "decided_by": "", "decided_at": "", "note": "", "first_seen": now}
         stem_ = name_stem(Path(rel).name)
         if not e.get("decision"):
@@ -3044,8 +3163,8 @@ def inspect_folder(ctx, folder, out_root, template_cols, log=print):
     shutil.rmtree(scratch, ignore_errors=True)
     if ctx_key:
         _cache_sweep(out_root, cache_names)
-        log("Incremental inspection: %d of %d file(s) were unchanged (same file, same live file, lookup and rules) and their result was reused; %d read again." % (
-            n_reused, len(files), len(files) - n_reused))
+        log("Incremental inspection: %d of %d file(s) were unchanged (same file, same rules, same live records and lookup rows for the countries of the file) and their result was reused%s; %d read again." % (
+            n_reused, len(files), (" (%d of them although records were added to the live file of their country: they had nothing new)" % n_appended) if n_appended else "", len(files) - n_reused))
     write_report(out_root / "Submissions_report.xlsx", rows, details, ctx, not_read)
     log("report: %s" % (out_root / "Submissions_report.xlsx"))
     return rows
