@@ -216,6 +216,9 @@ def main():
     ap.add_argument("--keep-copied-rounds", action="store_true",
                     help="do not remove the rounds that the lookup does not have and that copy another round of the "
                          "same Response and date (they are removed by default and listed in the audit)")
+    ap.add_argument("--no-year-twins", action="store_true",
+                    help="keep a record dated in an earlier year than the year in its campaign code even when the same district, round and vaccine "
+                         "also has a record of the campaign year with the same figures (by default the earlier-dated one is a duplicate with a year typo: removed and listed)")
     ap.add_argument("--align-response-names", nargs="*", metavar="COUNTRY", default=None,
                     help="rename a Response to the exact name of the lookup when it is clearly the same campaign (same country, "
                          "start date within 7 days, the lookup name starts with the Response). Done by default for all countries; "
@@ -652,6 +655,15 @@ def main():
             print("campaign code not in the lookup moved to the campaign it repeats: %d lines (%s), %d removed as copies, %d population value(s) corrected" %
                   (len(stray_log), ", ".join(sorted(set(stray_log["Response"].astype(str)))), int(stray_drop.sum()), len(st_pop)), flush=True)
 
+    # records dated before the year of their campaign code that repeat a later-dated record of the same place (a year typo): removed, listed in Removed_copies
+    yt_drop = pd.Series(False, index=df.index)
+    yt_log = pd.DataFrame()
+    if not getattr(a, "no_year_twins", False):
+        yt_drop, yt_log = find_year_typo_twins(df)
+        if yt_drop.any():
+            print("duplicates with a wrong year removed: %d rows (%s); listed in sheet Removed_copies of the audit workbook" %
+                  (int(yt_drop.sum()), ", ".join(sorted(set(yt_log["Response"].astype(str) + " " + yt_log["Round_Add"].astype(str))))), flush=True)
+
     # duplicates (the portal's duplicate check and fix) and records that already exist in the repository
     dup_drop = pd.Series(False, index=df.index)
     dup_log, dup_groups = pd.DataFrame(), pd.DataFrame()
@@ -685,10 +697,13 @@ def main():
 
     if len(stray_log):
         copy_log = pd.concat([copy_log, stray_log], ignore_index=True) if len(copy_log) else stray_log
-    pre_drop = copy_drop | dup_drop | exist_drop | stray_drop
+    if len(yt_log):
+        copy_log = pd.concat([copy_log, yt_log], ignore_index=True) if len(copy_log) else yt_log
+    pre_drop = copy_drop | dup_drop | exist_drop | stray_drop | yt_drop
     pre_label = pd.Series("", index=df.index)
     pre_label[copy_drop] = "(copied round removed)"
     pre_label[stray_drop] = "(copy under another campaign code removed)"
+    pre_label[yt_drop] = "(duplicate with a wrong year removed)"
     pre_label[dup_drop] = "(duplicate removed)"
     pre_label[exist_drop] = "(already in the repository)"
 
@@ -2010,6 +2025,54 @@ def find_stray_campaign_copies(df, lk, days=7, min_match=0.75, agree=0.02):
                          "Round_Add": df.at[i, "Round_Add"], "Response": df.at[i, "Response"],
                          "TotalNbrVaccPolio": df.at[i, "TotalNbrVaccPolio"], "Reason": why + " - " + action})
     return renames, drop, pop_fixes, pd.DataFrame(rows)
+
+
+def find_year_typo_twins(df):
+    """A record dated in an EARLIER year than the year written in its campaign code that repeats a later-dated record (a duplicate with a year typo).
+
+    Example (Nigeria, June 2026): NIE-2026-01-SNID_bOPV-nOPV Round 1 holds 39 Kano districts dated 1-2 March 2025, and the same 39 districts dated
+    7 March 2026 with the same vaccinated figures and populations. The lookup has no start for that campaign within 14 days of March 2025 (nearest:
+    2026-03-07), so the date was never moved, and the review and the dashboard counted March 2025 activity of a 2026 campaign.
+
+    A record is removed only when ALL hold: the Response carries a year Y (-20YY-) and the record is dated before Y; the same country, province,
+    district, Response, round and vaccine has another record dated in Y or later; both have the same vaccinated total (more than 0) and the same
+    PopPolio (or both empty). The record dated in Y is kept. A record that has no such twin is left alone (listed nowhere: the quality check reports it).
+    Returns (drop mask, log DataFrame with the columns of the Removed_copies sheet)."""
+    drop = pd.Series(False, index=df.index)
+    need = {"Country", "Province", "District", "Response", "Round_Add", "Vaccine_type", "SIA_date", "TotalNbrVaccPolio"}
+    if df.empty or not need <= set(df.columns):
+        return drop, pd.DataFrame()
+    d = pd.to_datetime(df["SIA_date"], errors="coerce")
+    cy = pd.to_numeric(df["Response"].astype(str).str.extract(r"-(20[0-9][0-9])")[0], errors="coerce")
+    early = cy.notna() & d.notna() & (d.dt.year < cy)
+    if not early.any():
+        return drop, pd.DataFrame()
+    tot = pd.to_numeric(df["TotalNbrVaccPolio"], errors="coerce")
+    pop = pd.to_numeric(df["PopPolio"], errors="coerce") if "PopPolio" in df.columns else pd.Series(np.nan, index=df.index)
+
+    def key(i):
+        return (_lkc(df.at[i, "Country"]), str(df.at[i, "Province"]).strip().upper(), str(df.at[i, "District"]).strip().upper(),
+                str(df.at[i, "Response"]).strip(), str(df.at[i, "Round_Add"]).strip(), str(df.at[i, "Vaccine_type"]).strip())
+
+    pool = {}
+    for i in df.index[cy.notna() & d.notna() & (d.dt.year >= cy)]:
+        pool.setdefault(key(i), []).append(i)
+    rows = []
+    for i in df.index[early]:
+        t = tot[i]
+        if not (t > 0):
+            continue
+        twins = [j for j in pool.get(key(i), []) if tot[j] == t and ((pd.isna(pop[j]) and pd.isna(pop[i])) or pop[j] == pop[i])]
+        if len(twins) != 1:
+            continue
+        j = twins[0]
+        drop[i] = True
+        rows.append({"Original_row": int(df.at[i, "_row"]) if "_row" in df.columns else i, "Country": df.at[i, "Country"], "Province": df.at[i, "Province"],
+                     "District": df.at[i, "District"], "SIA_date": _dkey(df.at[i, "SIA_date"]), "Round_Add": df.at[i, "Round_Add"], "Response": df.at[i, "Response"],
+                     "TotalNbrVaccPolio": df.at[i, "TotalNbrVaccPolio"],
+                     "Reason": "dated %s, before the year %d of its campaign code; the same district, round and vaccine has a record dated %s with the same vaccinated total and population: duplicate with a year typo, removed (the %s record is kept)" % (
+                         _dkey(df.at[i, "SIA_date"]), int(cy[i]), _dkey(df.at[j, "SIA_date"]), _dkey(df.at[j, "SIA_date"]))})
+    return drop, pd.DataFrame(rows)
 
 
 def find_geo(user_path, src):
